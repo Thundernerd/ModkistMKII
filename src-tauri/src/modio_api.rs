@@ -96,6 +96,9 @@ pub struct ApiError {
     /// response that means the caller cannot access the mod (not 5xx / 429 / 401
     /// / transport). Callers treat this as "mod unavailable".
     pub inaccessible_after_bearer_retry: bool,
+    /// Set when the connection failed: mod.io could not be reached, or it hung
+    /// up before the whole response arrived.
+    pub(crate) connection_failed: bool,
     /// Set when `ApiClient` reported this failure to Sentry (logged at error).
     /// Callers then log it at info: a second report would carry their ids,
     /// and Sentry would open one issue per mod.
@@ -103,13 +106,22 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn transport(message: String) -> Self {
+    fn connection_failed(message: String) -> Self {
+        Self {
+            connection_failed: true,
+            ..Self::unparsable(message)
+        }
+    }
+
+    /// The error for a complete response that is not the JSON we expect.
+    fn unparsable(message: String) -> Self {
         Self {
             status: None,
             error_ref: None,
             message,
             retry_after_secs: None,
             inaccessible_after_bearer_retry: false,
+            connection_failed: false,
             reported: false,
         }
     }
@@ -123,6 +135,7 @@ impl ApiError {
             message: "Your mod.io session has expired. Sign in again.".to_string(),
             retry_after_secs: None,
             inaccessible_after_bearer_retry: false,
+            connection_failed: false,
             reported: false,
         }
     }
@@ -207,6 +220,15 @@ impl ApiError {
             .is_some_and(|status| (500..600).contains(&status))
     }
 
+    /// True when the request failed because of the user's connection or a mod.io
+    /// outage: no complete response, or a gateway in front of mod.io answered
+    /// (502, 503, 504). The app cannot do anything about these and the user is
+    /// told, so they are logged at info and kept out of Sentry. A 500 is not
+    /// one of them: our own request may have caused it.
+    pub(crate) fn is_outage(&self) -> bool {
+        self.connection_failed || matches!(self.status, Some(502..=504))
+    }
+
     /// True when a failed bearer retry should be treated as "this mod is gone
     /// or inaccessible", rather than a transient or session problem.
     fn should_mark_inaccessible_after_bearer_retry(&self) -> bool {
@@ -225,11 +247,16 @@ impl ApiError {
         self
     }
 
-    /// Reports a failed request to Sentry (see [`Self::log`]) and marks it
-    /// reported, so callers log it at info.
+    /// Logs a failed request and reports it to Sentry (see [`Self::log`]),
+    /// marking it reported, so callers log it at info. An outage (see
+    /// [`Self::is_outage`]) only reaches the log file.
     fn report(mut self, method: &str, path: &str) -> Self {
-        self.log(method, path);
-        self.reported = true;
+        if self.is_outage() {
+            self.log_details(method, path);
+        } else {
+            self.log(method, path);
+            self.reported = true;
+        }
         self
     }
 
@@ -237,8 +264,8 @@ impl ApiError {
     /// window) go to the log file at info. The report (error) holds only what
     /// does not vary per request, as Sentry groups message events by their
     /// text: the method, the route template, the status and `error_ref`.
-    /// Without a status (no response, or one whose body could not be read or
-    /// parsed) the report says so in one text, whichever request noticed it.
+    /// Without a status the response could not be parsed: every other failure
+    /// without one is an outage.
     fn log(&self, method: &str, path: &str) {
         self.log_details(method, path);
         let route = route_template(path);
@@ -248,7 +275,9 @@ impl ApiError {
                 self.error_ref
             ),
             None => {
-                log::error!("mod.io API error: {method} {route} failed without a readable response")
+                log::error!(
+                    "mod.io API error: {method} {route} returned a response that could not be parsed"
+                )
             }
         }
     }
@@ -808,7 +837,7 @@ impl ApiClient {
         let response = request.send().await.map_err(|e| {
             // reqwest's text includes the URL, with the api_key query.
             let e = e.without_url();
-            let error = ApiError::transport(format!("mod.io request failed: {e}"));
+            let error = ApiError::connection_failed(format!("mod.io request failed: {e}"));
             if on_failure.is_quiet() {
                 log::debug!(
                     "mod.io <- {method_label} {path} transport error: {}",
@@ -849,7 +878,7 @@ impl ApiClient {
             .bytes()
             .await
             .map_err(|e| {
-                ApiError::transport(format!("Did not read mod.io response: {e}"))
+                ApiError::connection_failed(format!("Did not read mod.io response: {e}"))
                     .unreadable_response(&method_label, path, on_failure)
             })?
             .to_vec();
@@ -874,6 +903,7 @@ impl ApiClient {
             message,
             retry_after_secs: retry_after,
             inaccessible_after_bearer_retry: false,
+            connection_failed: false,
             reported: false,
         };
         // If mod.io rate limited us, pause all subsequent requests for the
@@ -948,7 +978,7 @@ impl ApiClient {
             .send_raw(method, path, token, query, form, on_failure)
             .await?;
         serde_json::from_slice(&bytes).map_err(|e| {
-            ApiError::transport(format!("Did not parse mod.io response: {e}")).unreadable_response(
+            ApiError::unparsable(format!("Did not parse mod.io response: {e}")).unreadable_response(
                 &method_label,
                 path,
                 on_failure,
@@ -1017,9 +1047,9 @@ impl ApiClient {
                         bearer_error.message
                     );
                 } else {
-                    // 429/5xx/transport on the bearer retry is a genuinely
-                    // unexpected failure the caller will propagate, so surface
-                    // it once. send_raw already reported a 429, even when quiet.
+                    // 429/5xx/transport on the bearer retry is a failure the
+                    // caller will propagate, so surface it once. send_raw
+                    // already reported a 429, even when quiet.
                     api_key_error.log_details("GET", context);
                     if !bearer_error.is_rate_limited() {
                         return Err(bearer_error.report("GET", context));
@@ -1527,6 +1557,7 @@ mod tests {
             message: String::new(),
             retry_after_secs: None,
             inaccessible_after_bearer_retry: false,
+            connection_failed: false,
             reported: false,
         };
         assert!(error(404, MODFILE_NOT_FOUND_ERROR_REF).is_known_not_found());
@@ -1615,6 +1646,7 @@ mod tests {
             message: "slow down".to_string(),
             retry_after_secs: Some(60),
             inaccessible_after_bearer_retry: false,
+            connection_failed: false,
             reported: false,
         };
         assert!(err.is_rate_limited());
@@ -1629,6 +1661,7 @@ mod tests {
             message: "not subscribed".to_string(),
             retry_after_secs: None,
             inaccessible_after_bearer_retry: false,
+            connection_failed: false,
             reported: false,
         };
         assert!(err.is_not_subscribed());
@@ -1644,6 +1677,7 @@ mod tests {
             message: "The mod ID you have included in your request could not be found.".to_string(),
             retry_after_secs: None,
             inaccessible_after_bearer_retry: false,
+            connection_failed: false,
             reported: false,
         };
         assert!(err.is_not_found());
@@ -1660,6 +1694,7 @@ mod tests {
             message: "test".to_string(),
             retry_after_secs: None,
             inaccessible_after_bearer_retry: false,
+            connection_failed: false,
             reported: false,
         }
     }
@@ -1710,6 +1745,7 @@ mod tests {
             message: "too many requests".to_string(),
             retry_after_secs: None,
             inaccessible_after_bearer_retry: false,
+            connection_failed: false,
             reported: false,
         };
         assert!(
