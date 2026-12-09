@@ -210,7 +210,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          # Intel runner: the arm64 pool (macos-latest) often has no capacity and
+          # GitHub cancels the job after ~15 minutes in the queue. The universal
+          # build compiles both architectures, so the runner's own does not matter.
+          - os: macos-26-intel
             platform: macos-universal
             tauri_args: --target universal-apple-darwin
           - os: windows-latest
