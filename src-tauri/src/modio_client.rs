@@ -663,10 +663,13 @@ fn delete_stored_session(app: &AppHandle) -> Result<(), String> {
 }
 
 /// The level for logging `error` from a caller: `level`, or info when mod.io
-/// rejected our credentials or `ApiClient` already reported the failure (see
-/// [`ModioError`]).
+/// rejected our credentials, the failure is an outage or `ApiClient` already
+/// reported it (see [`ModioError`]).
 pub(crate) fn caller_log_level(error: &ApiError, level: log::Level) -> log::Level {
-    level_unless_already_handled(error.is_unauthorized() || error.reported, level)
+    level_unless_already_handled(
+        error.is_unauthorized() || error.is_outage() || error.reported,
+        level,
+    )
 }
 
 /// `level`, or info when `ApiClient` already logged and explained the failure.
@@ -686,8 +689,9 @@ fn level_unless_already_handled(already_handled: bool, level: log::Level) -> log
 /// for a private mod read while signed out (HTTP 403): the message already asks
 /// the user to sign in, and for a picked version whose file the author
 /// deleted (HTTP 404): the message already tells the user. Any other failure
-/// `ApiClient` reported (a 5xx, a 429, a transport error) is likewise logged at
-/// info: its report holds no ids, so it groups into one Sentry issue.
+/// `ApiClient` reported (a 500, a 429) is likewise logged at info: its report
+/// holds no ids, so it groups into one Sentry issue. An outage
+/// (`ApiError::is_outage`) is logged at info and reported by nobody.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModioError {
     pub message: String,
@@ -705,6 +709,8 @@ enum Handled {
     CredentialsRejected,
     SignInRequired,
     ModfileDeleted,
+    /// The user's connection or mod.io itself was down.
+    Outage,
     /// `ApiClient` reported it to Sentry.
     Reported,
 }
@@ -724,10 +730,13 @@ impl ModioError {
     }
 
     /// `handled` unless mod.io rejected our credentials (HTTP 401); when
-    /// nothing else handled it, whether `ApiClient` reported it.
+    /// nothing else handled it, whether it is an outage or `ApiClient` reported
+    /// it.
     fn from_api_with(error: ApiError, logged_in: bool, handled: Handled) -> Self {
         let handled = if error.is_unauthorized() {
             Handled::CredentialsRejected
+        } else if handled == Handled::No && error.is_outage() {
+            Handled::Outage
         } else if handled == Handled::No && error.reported {
             Handled::Reported
         } else {
@@ -792,8 +801,8 @@ impl ModioError {
 
     /// `level` for an ordinary failure; info when the failure was already
     /// handled: mod.io rejected our credentials, the user must sign in to
-    /// read the mod, the picked version was deleted, or `ApiClient` reported
-    /// it.
+    /// read the mod, the picked version was deleted, it is an outage, or
+    /// `ApiClient` reported it.
     pub(crate) fn log_level(&self, level: log::Level) -> log::Level {
         level_unless_already_handled(self.handled != Handled::No, level)
     }
@@ -1980,6 +1989,7 @@ mod format_api_error_tests {
             message: "The mod ID you have included in your request could not be found.".to_string(),
             retry_after_secs: None,
             inaccessible_after_bearer_retry: false,
+            connection_failed: false,
             reported: false,
         }
     }
@@ -2011,6 +2021,7 @@ mod is_mod_unavailable_tests {
             message: "test".to_string(),
             retry_after_secs: None,
             inaccessible_after_bearer_retry,
+            connection_failed: false,
             reported: false,
         }
     }

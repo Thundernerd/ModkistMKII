@@ -9,7 +9,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::logging::report_capture::{capture_reports, sentry_reports};
+use crate::logging::report_capture::{capture_reports, log_lines, sentry_reports};
 
 pub(crate) const GAME_ID: u64 = 3213;
 pub(crate) const TOKEN: &str = "expired-token";
@@ -398,9 +398,9 @@ async fn a_server_error_on_a_mod_read_without_a_token_is_still_reported_to_sentr
     capture_reports();
     let server = FakeModio::start(|_| {
         (
-            503,
+            500,
             None,
-            r#"{"error":{"code":503,"message":"Service Unavailable"}}"#.to_string(),
+            r#"{"error":{"code":500,"message":"Internal Server Error"}}"#.to_string(),
         )
     });
     let (client, _) = server.client();
@@ -705,18 +705,18 @@ async fn another_tokenless_401_is_reported_as_itself_and_leaves_the_refused_key_
 
 // --- Stable Sentry text for failed requests (issue #121) ---------------------
 
-fn service_unavailable() -> (u16, Option<u32>, String) {
+fn internal_server_error() -> (u16, Option<u32>, String) {
     (
-        503,
+        500,
         None,
-        r#"{"error":{"code":503,"message":"Service Unavailable"}}"#.to_string(),
+        r#"{"error":{"code":500,"message":"Internal Server Error"}}"#.to_string(),
     )
 }
 
 #[tokio::test]
 async fn a_failed_request_reports_no_response_headers() {
     capture_reports();
-    let server = FakeModio::start(|_| service_unavailable());
+    let server = FakeModio::start(|_| internal_server_error());
     let (client, _) = server.client();
 
     let _ = client
@@ -741,7 +741,7 @@ async fn a_failed_request_reports_no_response_headers() {
 /// different mods must be one issue, not one per mod.
 #[tokio::test]
 async fn the_same_failure_on_different_mods_is_reported_with_the_same_text() {
-    let server = FakeModio::start(|_| service_unavailable());
+    let server = FakeModio::start(|_| internal_server_error());
     let (client, _) = server.client();
 
     capture_reports();
@@ -767,7 +767,7 @@ async fn the_same_failure_on_different_mods_is_reported_with_the_same_text() {
         first[0]
     );
     assert!(
-        first[0].contains("503"),
+        first[0].contains("status=500"),
         "the report should keep the status: {}",
         first[0]
     );
@@ -821,32 +821,142 @@ fn unreachable_base_url() -> String {
     base_url
 }
 
-#[tokio::test]
-async fn a_transport_failure_is_reported_with_the_same_text_for_every_mod() {
-    let client = ApiClient::new("game-key".into(), Some(GAME_ID), None, false)
+fn unreachable_client() -> ApiClient {
+    ApiClient::new("game-key".into(), Some(GAME_ID), None, false)
         .unwrap()
-        .with_base_url(unreachable_base_url());
+        .with_base_url(unreachable_base_url())
+}
 
+// --- Connection failures and gateway errors (issues #165, #166, #259, #265, #266)
+
+#[tokio::test]
+async fn an_unreachable_mod_io_is_logged_but_not_reported_to_sentry() {
     capture_reports();
-    let _ = client
+    let client = unreachable_client();
+
+    let error = client
         .get_mod_file(GAME_ID, ModId(4406867), FileId(6642350), None)
-        .await;
-    let first = sentry_reports();
+        .await
+        .err()
+        .expect("request should fail");
 
-    capture_reports();
-    let _ = client
-        .get_mod_file(GAME_ID, ModId(1), FileId(2), None)
-        .await;
-    let second = sentry_reports();
-
-    assert_eq!(first.len(), 1, "{first:#?}");
-    assert_eq!(
-        first, second,
-        "both failures should file the same Sentry issue"
+    assert_eq!(error.status, None);
+    assert_eq!(sentry_reports(), Vec::<String>::new());
+    let lines = log_lines();
+    assert!(
+        lines.iter().any(
+            |line| line.contains("/games/3213/mods/4406867/files/6642350")
+                && line.contains("transport error")
+        ),
+        "the failure should be in the log file: {lines:#?}"
     );
     assert!(
-        !first[0].contains("game-key"),
-        "the report contains the API key: {}",
-        first[0]
+        !lines.iter().any(|line| line.contains("game-key")),
+        "the log contains the API key: {lines:#?}"
+    );
+}
+
+/// With a session token the api_key read is quiet and the bearer retry decides
+/// what to report.
+#[tokio::test]
+async fn an_unreachable_mod_io_on_the_bearer_retry_is_not_reported_to_sentry() {
+    capture_reports();
+    let client = unreachable_client();
+
+    let _ = client
+        .get_mod_dependencies(GAME_ID, ModId(2400035), Some(TOKEN))
+        .await;
+
+    assert_eq!(sentry_reports(), Vec::<String>::new());
+    assert!(
+        log_lines()
+            .iter()
+            .any(|line| line
+                .contains("mod.io API error [GET /games/3213/mods/2400035/dependencies]")),
+        "the failure should be in the log file: {:#?}",
+        log_lines()
+    );
+}
+
+/// A server that promises a longer body than it sends before it hangs up.
+fn truncating_base_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 X\r\ncontent-length: 500\r\n\r\n{\"data\":");
+        }
+    });
+    base_url
+}
+
+#[tokio::test]
+async fn a_connection_lost_mid_response_is_not_reported_to_sentry() {
+    capture_reports();
+    let client = ApiClient::new("game-key".into(), Some(GAME_ID), None, false)
+        .unwrap()
+        .with_base_url(truncating_base_url());
+
+    let error = client
+        .get_mods(GAME_ID, &ModQuery::default())
+        .await
+        .err()
+        .expect("request should fail");
+
+    assert!(
+        error.message.contains("Did not read mod.io response"),
+        "{}",
+        error.message
+    );
+    assert_eq!(sentry_reports(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_gateway_error_is_logged_but_not_reported_to_sentry() {
+    for status in [502, 503, 504] {
+        capture_reports();
+        let server = FakeModio::start(move |_| (status, None, "<html>Bad gateway</html>".into()));
+        let (client, _) = server.client();
+
+        let error = client
+            .get_mods(GAME_ID, &ModQuery::default())
+            .await
+            .err()
+            .expect("request should fail");
+
+        assert_eq!(error.status, Some(status));
+        assert_eq!(sentry_reports(), Vec::<String>::new());
+        assert!(
+            log_lines()
+                .iter()
+                .any(|line| line.contains("mod.io API error [GET /games/3213/mods]")),
+            "the failure should be in the log file: {:#?}",
+            log_lines()
+        );
+    }
+}
+
+/// A 2xx that is not the JSON we expect may be a change in mod.io's API, so it
+/// stays reported, in text that cannot be mistaken for a lost connection.
+#[tokio::test]
+async fn an_unparsable_response_is_still_reported_to_sentry() {
+    capture_reports();
+    let server = FakeModio::start(|_| (200, None, "<html></html>".into()));
+    let (client, _) = server.client();
+
+    let _ = client.get_mods(GAME_ID, &ModQuery::default()).await;
+
+    assert_eq!(
+        sentry_reports(),
+        vec![
+            "ERROR: mod.io API error: GET /games/{game}/mods returned a response that could not be parsed"
+                .to_string()
+        ]
     );
 }

@@ -63,9 +63,9 @@ async fn an_expired_token_while_mapping_dependencies_is_not_reported_per_mod() {
 
 fn server_error(_: &Received) -> (u16, Option<u32>, String) {
     (
-        503,
+        500,
         None,
-        r#"{"error":{"code":503,"message":"Service Unavailable"}}"#.to_string(),
+        r#"{"error":{"code":500,"message":"Internal Server Error"}}"#.to_string(),
     )
 }
 
@@ -126,6 +126,28 @@ async fn an_unparsable_response_while_mapping_dependencies_is_reported_once_per_
         signed_in_report, signed_out_report,
         "the same failure should group as one Sentry issue"
     );
+}
+
+fn bad_gateway(_: &Received) -> (u16, Option<u32>, String) {
+    (502, None, "<html>Bad gateway</html>".to_string())
+}
+
+/// `ApiClient` keeps a mod.io outage out of Sentry, so the callers must too:
+/// their warnings name the mod.
+#[tokio::test]
+async fn a_gateway_error_is_not_reported_by_the_callers_either() {
+    capture_reports();
+    let server = FakeModio::start(bad_gateway);
+    let signed_out = ModioState::signed_out_against(server.base_url.clone());
+    let signed_in = ModioState::signed_in_against(server.base_url.clone(), TOKEN);
+    let installed: HashSet<ModId> = PRIVATE_MODS.into_iter().collect();
+
+    for state in [&signed_out, &signed_in] {
+        build_dependency_map(state, &installed).await;
+        resolve_installed_file_version(state, ModId(100), FileId(70_707), None).await;
+    }
+
+    assert_eq!(sentry_reports(), Vec::<String>::new());
 }
 
 const EMPTY_LIST: &str = r#"{"data":[],"result_total":0}"#;
