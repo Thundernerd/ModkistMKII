@@ -22,6 +22,10 @@
 # Local change: an issue whose latest event comes from a release older than
 # $MIN_RELEASE is not filed. Nothing is recorded for a skipped issue, so it is
 # filed after all if a newer release hits it within LOOKBACK_HOURS.
+#
+# Local change: runs against GlitchTip, which serves the Sentry API with a few
+# differences: issues sort by "-first_seen" (it rejects "new"), an event's JSON
+# lives under its issue, and an event's release is only given as a tag.
 set -euo pipefail
 
 if [ -z "${SENTRY_AUTH_TOKEN:-}" ]; then
@@ -94,19 +98,22 @@ JQ
 
 # jq program that prints the event's release when it is older than $min. Prints
 # nothing for an event without a version-like release: better filed than missed.
+# Sentry gives the release as a field; GlitchTip only as the "release" tag.
 # A prerelease (1.0.6-rc.1) is older than its release (1.0.6).
 read -r -d '' OUTDATED_JQ <<'JQ' || true
 def version:
   capture("(^|@)v?(?<major>[0-9]+)\\.(?<minor>[0-9]+)\\.(?<patch>[0-9]+)(?<pre>-)?")
   | [(.major, .minor, .patch | tonumber), (if .pre then 0 else 1 end)];
-(.release | if type == "object" then .version else . end // "") as $release
+( (.release | if type == "object" then .version else . end)
+  // first(.tags[]? | select(.key == "release") | .value)
+  // "" ) as $release
 | select(($release | version) < ($min | version))
 | $release
 JQ
 
 # Comment the (already scrubbed) event JSON on a freshly filed issue. Best-effort.
 post_event_json() {
-  local issueUrl="$1" shortId="$2" project="$3" scrubbed="$4"
+  local issueUrl="$1" shortId="$2" issueId="$3" scrubbed="$4"
   [ -z "$scrubbed" ] && return 0
 
   local eventId file sentryJsonUrl comment
@@ -114,8 +121,8 @@ post_event_json() {
   file="${EVENT_JSON_DIR}/${shortId}.json"
   printf '%s\n' "$scrubbed" > "$file"
 
-  sentryJsonUrl="${SENTRY_HOST}/api/0/projects/${SENTRY_ORG}/${project}/events/${eventId}/json/"
-  comment="Latest Sentry event \`${eventId}\` as JSON, with personal data removed (user, hostname, device name, request, breadcrumbs, module paths, home-directory usernames). Full event (Sentry login required): [event JSON](${sentryJsonUrl})"
+  sentryJsonUrl="${SENTRY_HOST}/api/0/organizations/${SENTRY_ORG}/issues/${issueId}/events/${eventId}/json/"
+  comment="Latest Sentry event \`${eventId}\` as JSON, with personal data removed (user, hostname, device name, request, breadcrumbs, module paths, home-directory usernames). Full event (GlitchTip login required): [event JSON](${sentryJsonUrl})"
 
   if [ "${#scrubbed}" -gt "$MAX_INLINE_JSON" ]; then
     scrubbed=$(jq -c . <<<"$scrubbed")
@@ -144,7 +151,7 @@ The scrubbed JSON is too large to inline. Download \`${shortId}.json\` from the 
 filed=0
 for project in $SENTRY_PROJECTS; do
   q=$(jq -rn --arg q "$SENTRY_QUERY" '$q | @uri')
-  url="${SENTRY_HOST}/api/0/projects/${SENTRY_ORG}/${project}/issues/?query=${q}&sort=new&limit=50"
+  url="${SENTRY_HOST}/api/0/projects/${SENTRY_ORG}/${project}/issues/?query=${q}&sort=-first_seen&limit=50"
 
   resp=$(curl -fsS -H "Authorization: Bearer ${SENTRY_AUTH_TOKEN}" "$url") || {
     echo "::warning::Sentry API request failed for project '${project}' — skipping."
@@ -235,7 +242,7 @@ ${trace}
       echo "Filed ${shortId}: ${title}"
       echo "$shortId" >> "$seen"   # dedup within this run too
       filed=$((filed + 1))
-      post_event_json "$issueUrl" "$shortId" "$project" "$ev" || \
+      post_event_json "$issueUrl" "$shortId" "$issueId" "$ev" || \
         echo "::warning::Failed to attach event JSON for ${shortId}."
     else
       echo "::warning::Failed to create GitHub issue for ${shortId}."
