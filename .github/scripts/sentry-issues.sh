@@ -18,6 +18,10 @@
 # SCRUB_JQ), plus a link to the full event JSON on Sentry. The scrubbed JSON is
 # also written to $EVENT_JSON_DIR for upload as a workflow artifact, which is
 # what the comment falls back to when the JSON is too large to inline.
+#
+# Local change: an issue whose latest event comes from a release older than
+# $MIN_RELEASE is not filed. Nothing is recorded for a skipped issue, so it is
+# filed after all if a newer release hits it within LOOKBACK_HOURS.
 set -euo pipefail
 
 if [ -z "${SENTRY_AUTH_TOKEN:-}" ]; then
@@ -31,6 +35,7 @@ fi
 : "${MAX_PER_RUN:=25}"
 : "${ISSUE_LABEL:=sentry}"
 : "${EVENT_JSON_DIR:=sentry-events}"
+: "${MIN_RELEASE:=}"
 mkdir -p "$EVENT_JSON_DIR"
 
 # GitHub rejects comment bodies over 65536 characters; leave room for the wrapper.
@@ -85,6 +90,18 @@ del(.user, ._meta, .context)
 | del(.contexts.user?)
 | .tags |= ((. // []) | map(select(.key as $k | ["server_name", "user", "user.ip", "ip", "device.name"] | index($k) | not)))
 | walk(if type == "string" then scrub_home else . end)
+JQ
+
+# jq program that prints the event's release when it is older than $min. Prints
+# nothing for an event without a version-like release: better filed than missed.
+# A prerelease (1.0.6-rc.1) is older than its release (1.0.6).
+read -r -d '' OUTDATED_JQ <<'JQ' || true
+def version:
+  capture("(^|@)v?(?<major>[0-9]+)\\.(?<minor>[0-9]+)\\.(?<patch>[0-9]+)(?<pre>-)?")
+  | [(.major, .minor, .patch | tonumber), (if .pre then 0 else 1 end)];
+(.release | if type == "object" then .version else . end // "") as $release
+| select(($release | version) < ($min | version))
+| $release
 JQ
 
 # Comment the (already scrubbed) event JSON on a freshly filed issue. Best-effort.
@@ -172,6 +189,14 @@ for project in $SENTRY_PROJECTS; do
       # Scrub once here so neither the trace nor the JSON comment leaks personal data.
       [ -n "$ev" ] && ev=$(jq "$SCRUB_JQ" <<<"$ev" 2>/dev/null || true)
       [ -n "$ev" ] && trace=$(jq -r "$TRACE_JQ" <<<"$ev" 2>/dev/null || true)
+    fi
+
+    if [ -n "$MIN_RELEASE" ] && [ -n "$ev" ]; then
+      outdated=$(jq -r --arg min "$MIN_RELEASE" "$OUTDATED_JQ" <<<"$ev" 2>/dev/null || true)
+      if [ -n "$outdated" ]; then
+        echo "Skipped ${shortId}: ${outdated} is older than ${MIN_RELEASE}."
+        continue
+      fi
     fi
 
     printf -v body '%s\n' \
