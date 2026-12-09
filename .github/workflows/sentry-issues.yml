@@ -1,14 +1,16 @@
-# Files a GitHub issue for each new Sentry issue (deduplicated, with stack trace),
-# and comments the latest event's JSON on it with personal data removed.
+# Files a GitHub issue for each new GlitchTip issue (deduplicated, with stack
+# trace), and comments the latest event's JSON on it with personal data removed.
+# GlitchTip serves the Sentry API, so the names below still say Sentry.
 # Uses .github/scripts/sentry-issues.sh, vendored from
 # https://github.com/caezium/sentry-to-github-issues and extended.
 #
 # Required repository secret (Settings → Secrets and variables → Actions → Secrets):
-#   SENTRY_AUTH_TOKEN — read-only Sentry token (project:read, event:read, org:read)
+#   SENTRY_AUTH_TOKEN — read-only GlitchTip API token (project:read, event:read, org:read)
 #
 # Required repository variables (Settings → Secrets and variables → Actions → Variables):
-#   SENTRY_ORG        — Sentry organization slug
-#   SENTRY_PROJECTS   — Sentry project slug(s), space-separated
+#   SENTRY_HOST       — GlitchTip base URL, e.g. https://glitchtip.tnrd.net
+#   SENTRY_ORG        — GlitchTip organization slug
+#   SENTRY_PROJECTS   — GlitchTip project slug(s), space-separated
 #
 # Runs every 30 minutes; also runnable from Actions → Sentry Issues → Run workflow.
 
@@ -34,8 +36,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Poll Sentry and file GitHub issues
+      - name: Poll GlitchTip and file GitHub issues
         env:
+          SENTRY_HOST: ${{ vars.SENTRY_HOST }}
           SENTRY_ORG: ${{ vars.SENTRY_ORG }}
           SENTRY_PROJECTS: ${{ vars.SENTRY_PROJECTS }}
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
