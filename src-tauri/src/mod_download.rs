@@ -97,12 +97,7 @@ async fn write_download_response(
         }
     }
 
-    std::fs::write(destination, &bytes).map_err(|e| {
-        format!(
-            "Did not write downloaded mod file to {}: {e}",
-            destination.display()
-        )
-    })?;
+    write_downloaded_file(destination, &bytes)?;
 
     log::info!(
         "Downloaded {} bytes to {}",
@@ -112,9 +107,94 @@ async fn write_download_response(
     Ok(())
 }
 
+/// Writes the downloaded bytes to `destination`, creating its parent
+/// directory first. The caller creates that directory before the download
+/// starts, but it lives in the OS temp directory, and Windows Storage Sense,
+/// disk-cleanup tools or a user clearing %TEMP% can remove it while the
+/// download runs, which made the write fail with "The system cannot find the
+/// path specified" (issue #322).
+fn write_downloaded_file(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    let write = || -> std::io::Result<()> {
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(destination, bytes)
+    };
+
+    let result = match write() {
+        // The directory can vanish again between create_dir_all and write.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            log::warn!(
+                "Download directory for {} disappeared before the write; recreating it",
+                destination.display()
+            );
+            write()
+        }
+        result => result,
+    };
+
+    result.map_err(|e| {
+        format!(
+            "Did not write downloaded mod file to {}: {e}",
+            destination.display()
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "modkist-mod-download-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn writes_downloaded_file_when_its_directory_was_removed() {
+        let dir = test_dir("removed");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Simulates %TEMP% cleanup removing the directory mid-download.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let destination = dir.join("1_2_mod.zip");
+
+        write_downloaded_file(&destination, b"zip bytes").unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), b"zip bytes");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writes_downloaded_file_into_existing_directory() {
+        let dir = test_dir("existing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let destination = dir.join("1_2_mod.zip");
+
+        write_downloaded_file(&destination, b"zip bytes").unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), b"zip bytes");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reports_destination_when_write_fails() {
+        let dir = test_dir("blocked");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file where the parent directory should be makes the write fail.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"").unwrap();
+        let destination = blocker.join("1_2_mod.zip");
+
+        let error = write_downloaded_file(&destination, b"zip bytes").unwrap_err();
+
+        assert!(error.starts_with("Did not write downloaded mod file to "));
+        assert!(error.contains("1_2_mod.zip"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn appends_api_key_query_param() {
