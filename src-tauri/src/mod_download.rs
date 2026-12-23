@@ -108,32 +108,28 @@ async fn write_download_response(
 }
 
 /// Writes the downloaded bytes to `destination`, creating its parent
-/// directory first. The caller creates that directory before the download
-/// starts, but it lives in the OS temp directory, and Windows Storage Sense,
-/// disk-cleanup tools or a user clearing %TEMP% can remove it while the
-/// download runs, which made the write fail with "The system cannot find the
-/// path specified" (issue #322).
+/// directory first if it is missing. The caller creates that directory before
+/// the download starts, but it lives in the OS temp directory, and Windows
+/// Storage Sense, disk-cleanup tools or a user clearing %TEMP% can remove it
+/// while the download runs, which made the write fail with "The system cannot
+/// find the path specified" (issue #322).
 fn write_downloaded_file(destination: &Path, bytes: &[u8]) -> Result<(), String> {
     let write = || -> std::io::Result<()> {
         if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                // Deliberately warn, so it reaches Sentry: recurrences tell us
+                // whether downloads need to move out of the OS temp directory.
+                log::warn!(
+                    "Download directory {} was removed during the download; recreating it",
+                    parent.display()
+                );
+                std::fs::create_dir_all(parent)?;
+            }
         }
         std::fs::write(destination, bytes)
     };
 
-    let result = match write() {
-        // The directory can vanish again between create_dir_all and write.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            log::warn!(
-                "Download directory for {} disappeared before the write; recreating it",
-                destination.display()
-            );
-            write()
-        }
-        result => result,
-    };
-
-    result.map_err(|e| {
+    write().map_err(|e| {
         format!(
             "Did not write downloaded mod file to {}: {e}",
             destination.display()
